@@ -291,6 +291,31 @@ class TTS(Protocol):
     async def speak(self, text: str, voice: str = "") -> AsyncIterator[bytes]: ...
 
 
+@dataclass
+class ImageResult:
+    """Output from an ImageProvider generate() or edit() call."""
+    images: list[bytes] = field(default_factory=list)
+    mime_type: str = "image/png"
+    provider_id: str = ""
+    model: str = ""
+    revised_prompt: str = ""
+    metadata: dict = field(default_factory=dict)
+
+
+class ImageProvider(Protocol):
+    """Text/image in, generated/edited image bytes out."""
+
+    caps: dict
+
+    def generate(self, prompt: str, *, negative_prompt: str = "",
+                 width: int = 1024, height: int = 1024, aspect_ratio: str = "1:1",
+                 n: int = 1, timeout: float = 90.0, cancel_event: Any = None) -> ImageResult: ...
+
+    def edit(self, image_bytes: bytes, prompt: str, *, negative_prompt: str = "",
+             width: int = 1024, height: int = 1024, aspect_ratio: str = "1:1",
+             n: int = 1, timeout: float = 90.0, cancel_event: Any = None) -> ImageResult: ...
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 #  The declaration every provider file exposes
 # ─────────────────────────────────────────────────────────────────────────────
@@ -300,7 +325,7 @@ class TTS(Protocol):
 #
 #     PROVIDER = {
 #         "id":       "openai_compat",       # unique, stable, stored in config
-#         "kind":     "llm",                 # llm | stt | tts | engine
+#         "kind":     "llm",                 # llm | stt | tts | engine | image
 #         "label":    "OpenAI-compatible",   # what the panel shows
 #         "hint":     "Ollama · LM Studio · Groq · DeepSeek · OpenRouter · vLLM",
 #         "requires": ("httpx",),            # checked with find_spec, NOT imported
@@ -312,7 +337,7 @@ class TTS(Protocol):
 #         "caps":     {"tools": True, "tool_format": "openai", "max_tools": 12},
 #         "factory":  _make,                 # called ONCE, lazily, on first use
 #     }
-_KINDS = ("llm", "stt", "tts", "engine")
+_KINDS = ("llm", "stt", "tts", "engine", "image")
 _REQUIRED_KEYS = ("id", "kind", "label", "factory")
 
 
