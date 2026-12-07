@@ -953,7 +953,13 @@ def _draw_layers(p, layers: dict, acc, where: Callable, runs: Callable, fonts) -
     for pin in layers.get("pins") or []:
         pos = where(pin["lat"], pin["lon"])
         if pos:
-            _draw_pin(p, pos[0], pos[1], acc)
+            col = pin.get("color")
+            if isinstance(col, str) and col.startswith("#") and len(col) == 7:
+                try:
+                    col = (int(col[1:3], 16), int(col[3:5], 16), int(col[5:7], 16))
+                except ValueError:
+                    col = acc
+            _draw_pin(p, pos[0], pos[1], col if isinstance(col, (tuple, list)) else acc)
             placed.append(QRectF(pos[0] - 12, pos[1] - 12, 24, 24))
     if home:
         pos = where(home["lat"], home["lon"])
