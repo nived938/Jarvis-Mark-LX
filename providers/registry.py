@@ -191,6 +191,7 @@ def missing_fields(provider_id: str, cfg: dict) -> list[str]:
     # one. Reporting it here keeps a keyless MiniMax off the ladder instead of
     # spending a round trip on a 401 each time.
     if (catalog_entry(provider_id).get("local") is False
+            and not decl.get("uses_main_gemini_key")
             and not str(cfg.get("api_key", "")).strip()):
         out.append("API key")
     return out

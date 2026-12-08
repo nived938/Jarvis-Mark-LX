@@ -31,9 +31,6 @@ def available() -> bool:
 
 
 def _api_key_from(cfg: dict) -> str:
-    k = str(cfg.get("api_key") or "").strip()
-    if k:
-        return k
     try:
         from core import gemini as _gem
         return _gem.api_key()
@@ -244,9 +241,8 @@ PROVIDER = {
     "needs": (
         Field("model", "Model", kind="choice", default=_GEMINI_IMAGE_MODELS[0],
               choices=_ALL_MODELS),
-        Field("api_key", "Gemini API key override", kind="secret", required=False,
-              hint="Leave blank to reuse your main JARVIS Gemini API key"),
     ),
+    "uses_main_gemini_key": True,
     "caps": {"generate": True, "edit": True, "negative_prompt": True, "variations": True},
     "factory": _make,
 }
