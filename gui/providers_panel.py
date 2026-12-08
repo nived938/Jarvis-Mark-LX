@@ -113,8 +113,8 @@ class ProvidersOverlay(_HudOverlay):
     def __init__(self, parent=None):
         super().__init__(parent)
         # Imported HERE, on the click — never at startup. See the class docstring.
-        from memory.config_manager import (get_coding_provider, get_pipeline,
-                                           get_provider_config,
+        from memory.config_manager import (get_coding_provider, get_image_provider,
+                                           get_pipeline, get_provider_config,
                                            get_provider_mode, get_sidecar_first,
                                            get_sidecar_provider)
         from providers import registry
@@ -134,7 +134,7 @@ class ProvidersOverlay(_HudOverlay):
         self._models_ready.connect(self._on_models_ready)
         self._model_cache: dict[str, list] = {}
         self._fetching: set = set()
-        for _kind in ("tts", "stt", "llm"):
+        for _kind in ("tts", "stt", "llm", "image"):
             for _decl in registry.discover(_kind):
                 try:
                     _mod = __import__(f"providers.{_decl['_module']}",
@@ -235,6 +235,7 @@ class ProvidersOverlay(_HudOverlay):
                       for slot, sid in dict(get_pipeline()).items()}
         self._sidecar = self._normalise(get_sidecar_provider(), "llm")
         self._coding = self._normalise(get_coding_provider(), "llm")
+        self._image = self._normalise(get_image_provider(), "image")
         self._sidecar_first = get_sidecar_first()
         self._rebuild_body()
 
@@ -633,6 +634,7 @@ class ProvidersOverlay(_HudOverlay):
 
         self._body_lay.addWidget(self._sidecar_box_widget())
         self._body_lay.addWidget(self._coding_box_widget())
+        self._body_lay.addWidget(self._image_box_widget())
         self._body_lay.addStretch(1)
         self._update_footer()
 
@@ -961,6 +963,45 @@ class ProvidersOverlay(_HudOverlay):
             self._fetch_models(sid)
         QTimer.singleShot(0, self._rebuild_body)
 
+    def _image_box_widget(self) -> QWidget:
+        """Which provider generates and edits images in the Image Studio."""
+        head = self._label("🎨  IMAGE GENERATION", 9, C.PRI, bold=True)
+        w, lay = self._box([head])
+        lay.addWidget(self._label(
+            "Text-to-image and image editing. Text-only LLMs cannot draw — pick "
+            "Gemini Imagen, an OpenAI-compatible image API, or a local Stable Diffusion / ComfyUI server.",
+            7, C.TEXT_DIM))
+
+        sid = self._image
+
+        def fmt(entry, _decl):
+            mark = "🖥" if entry.get("local") else (
+                "☁" if entry.get("local") is False else "  ")
+            return f"{mark}  {entry['label']}"
+
+        self._image_combo = self._service_combo(
+            "image", ("Auto  —  Gemini Imagen / configured local", ""), fmt)
+        self._select(self._image_combo, sid)
+        self._image_combo.currentIndexChanged.connect(self._image_changed)
+        lay.addWidget(self._image_combo)
+
+        if not sid:
+            lay.addWidget(self._label(
+                "Uses your Gemini key (Imagen / Gemini Image) when set, or detects a local SD/ComfyUI server.",
+                7, C.TEXT_DIM))
+        else:
+            self._fields_into(lay, "image", sid)
+        return w
+
+    def _image_changed(self, _ix) -> None:
+        sid = self._image_combo.currentData() or ""
+        self._remember_edits()
+        self._image = sid
+        if sid:
+            self._apply_entry("image", sid)
+            self._fetch_models(sid)
+        QTimer.singleShot(0, self._rebuild_body)
+
     def _update_footer(self) -> None:
         if self._mode != "pipeline":
             self._footer.setText(
@@ -1162,6 +1203,7 @@ class ProvidersOverlay(_HudOverlay):
             sidecar=self._sidecar,
             sidecar_first=self._first_combo.currentData() == "before",
             coding=self._coding,
+            image=self._image,
         )
 
         # Providers are cached by configuration; a changed setting must not go

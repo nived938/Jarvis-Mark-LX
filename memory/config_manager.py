@@ -721,7 +721,7 @@ def _upgrade_ids(block: dict) -> dict:
     pipe = block.get("pipeline")
     if isinstance(pipe, dict):
         block["pipeline"] = {k: moved.get(v, v) for k, v in pipe.items()}
-    for key in ("sidecar", "coding"):
+    for key in ("sidecar", "coding", "image"):
         if block.get(key) in moved:
             block[key] = moved[block[key]]
     return block
@@ -829,6 +829,15 @@ def save_coding_provider(provider_id: str) -> None:
     _patch_providers(coding=(provider_id or "").strip())
 
 
+def get_image_provider() -> str:
+    """The service chosen for AI image generation/editing, or '' for auto (Gemini)."""
+    return str(get_providers().get("image", "") or "").strip()
+
+
+def save_image_provider(provider_id: str) -> None:
+    _patch_providers(image=(provider_id or "").strip())
+
+
 def get_sidecar_first() -> bool:
     """Whether the side-call provider is tried BEFORE Gemini rather than after.
 
@@ -848,7 +857,7 @@ def save_sidecar_first(enabled: bool) -> None:
 @_locked
 def save_providers(mode: str = None, pipeline: dict = None, creds: dict = None,
                    sidecar: str = None, sidecar_first: bool = None,
-                   coding: str = None) -> None:
+                   coding: str = None, image: str = None) -> None:
     """Write the whole providers block in ONE file write.
 
     The settings panel used to call five setters in a row — one per provider's
@@ -893,6 +902,8 @@ def save_providers(mode: str = None, pipeline: dict = None, creds: dict = None,
         block["sidecar_first"] = bool(sidecar_first)
     if coding is not None:
         block["coding"] = str(coding or "").strip()
+    if image is not None:
+        block["image"] = str(image or "").strip()
 
     data["providers"] = block
     _write_config(data)

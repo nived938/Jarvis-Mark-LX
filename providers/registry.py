@@ -37,6 +37,7 @@ _MODULES: dict[str, tuple[str, ...]] = {
     "stt": ("stt_whisper",),
     "tts": ("tts_piper", "tts_system", "tts_elevenlabs"),
     "engine": ("engine_pipeline",),
+    "image": ("image_gemini", "image_openai", "image_local"),
 }
 
 _declarations: dict[str, dict] = {}     # id -> PROVIDER, for modules imported so far
