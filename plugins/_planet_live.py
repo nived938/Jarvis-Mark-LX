@@ -1824,6 +1824,10 @@ class PlanetWidget(QWidget):
             pos = where(layers["iss"]["lat"], layers["iss"]["lon"])
             if pos:
                 hits.append((pos[0], pos[1], 22.0, "iss", layers["iss"]))
+        for pin in layers.get("pins") or []:
+            pos = where(pin["lat"], pin["lon"])
+            if pos:
+                hits.append((pos[0], pos[1], 14.0, "pin", pin))
         self.hits = hits
         self._layers_drawn = layers
         self._paint_countries(p, proj)
@@ -2346,6 +2350,16 @@ class PlanetWidget(QWidget):
             lines = [(mid, QColor("#eaf6ff"), "✦ ISS"),
                      (small, QColor("#8ea6b8"), f"{_dist(d.get('alt_km'), units, alt=True)}  ·  "
                                                 f"{d.get('speed_kmh', 0):,.0f} km/h".replace(",", " "))]
+        elif kind == "pin":
+            col = QColor(d.get("color") or "#5ad2ff")
+            sub = " · ".join(x for x in (d.get("category"), d.get("distance_text")) if x)
+            lines = [(mid, col, f"◉ {d.get('label') or d.get('name') or 'Place'}")]
+            if sub:
+                lines.append((small, QColor("#eaf6ff"), sub[:60]))
+            if d.get("address"):
+                lines.append((small, QColor("#8ea6b8"), str(d["address"])[:60]))
+            if d.get("opening_hours"):
+                lines.append((small, QColor("#8ea6b8"), f"Hours: {d['opening_hours']}"[:60]))
         lines = [ln for ln in lines if ln[2].strip()]
         if not lines:
             return
@@ -2501,6 +2515,23 @@ class PlanetWidget(QWidget):
         self.vel = (0.0, 0.0)
         if hit:
             data = hit["data"]
+            if hit["kind"] == "pin":
+                self.fly_to(data["lat"], data["lon"], min(self.span, 2.0))
+                col = data.get("color") or "#5ad2ff"
+                card = [("big", col, str(data.get("name") or data.get("label") or "Place")[:42])]
+                sub = " · ".join(x for x in (data.get("category"), data.get("distance_text")) if x)
+                if sub:
+                    card.append(("mid", "#eaf6ff", sub[:52]))
+                for lbl, key in (("Address", "address"), ("Hours", "opening_hours"),
+                                 ("Phone", "phone"), ("Rating", "rating"), ("Web", "website")):
+                    if data.get(key):
+                        card.append(("small", "#8ea6b8", f"{lbl}: {data[key]}"[:60]))
+                self.card_override = card
+                if data.get("origin"):
+                    o = data["origin"]
+                    self.lines = [[(o["lat"], o["lon"]), (data["lat"], data["lon"])]]
+                self.update()
+                return
             span = {"quake": 150.0, "event": 250.0, "plane": 40.0, "iss": 6371.0}[hit["kind"]]
             self.fly_to(data["lat"], data["lon"], min(self.span, span) if hit["kind"] != "iss" else span)
             return

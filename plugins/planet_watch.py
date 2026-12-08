@@ -2619,6 +2619,40 @@ def _present(st: dict, player, *, remember: bool = True, preset=None, focus_ref=
         _state["now"] = st
         facts["controls"] = "the user can also drag, scroll-zoom, double-click and click items on the view"
         return "live", facts
+
+
+def show_pins_on_map(
+    player,
+    center_lat: float,
+    center_lon: float,
+    span_km: float = 4.0,
+    pins: Optional[list[dict]] = None,
+    radius_m: Optional[float] = None,
+    lines: Optional[list[dict]] = None,
+    card_lines: Optional[list[tuple[str, str, str]]] = None,
+    home: Optional[dict] = None,
+) -> str:
+    """Display custom pins/routes/radius on the existing Planet Watch map."""
+    st = _new_state(
+        (center_lat, center_lon),
+        max(0.5, float(span_km or 4.0)),
+        pins=list(pins or []),
+        lines=list(lines or []),
+        radius_m=radius_m,
+    )
+    lv = _live_view(player, open_it=True)
+    if lv is not None:
+        shown_state = dict(st, preset={"home": home} if home else {})
+        def _apply(w):
+            w.show_state(shown_state)
+            if card_lines:
+                w.card_override = list(card_lines)
+                w.update()
+        _on_live(lv, _apply)
+        _state["now"] = st
+        return "live"
+    pic, _ = _render(st, preset={"home": home} if home else {})
+    return _show(player, pic, "Nearby Places")
     if unasked and st.get("_live_only"):
         return "none", {}
     path, facts = _render(st, preset, focus_ref)
