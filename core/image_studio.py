@@ -198,6 +198,10 @@ def _effective_provider_cfg(sid: str) -> dict:
     entry = registry.catalog_entry(sid)
     defaults = registry.defaults(sid)
     merged = {**defaults, **(entry.get("values") or {}), **stored}
+    if sid.startswith("image_gemini") and not str(merged.get("api_key") or "").strip():
+        main_key = str(load_api_keys().get("gemini_api_key") or "").strip()
+        if main_key:
+            merged["api_key"] = main_key
     return merged
 
 
