@@ -43,7 +43,7 @@ import threading
 import time
 from typing import Optional
 
-from core import appidentity, installed_apps, outcome
+from core import appidentity, installed_apps, outcome, verify
 from core.lazyimport import LazyModule, installed
 from memory.config_manager import get_assistant_name
 
@@ -289,8 +289,56 @@ def _say(player, instruction: str) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 #  Launch + verify, off the conversation's thread
 # ─────────────────────────────────────────────────────────────────────────────
+def _wait_for_visible_window(spoken: str, before: set[int],
+                             before_snap: verify.Snapshot,
+                             timeout: float = _LAUNCH_TIMEOUT):
+    """Wait for *spoken* to produce a visible non-minimized desktop window.
+
+    Returns ``(appeared_match, transition_result)``. Checking only the process
+    table misses background/tray-only processes and misses apps (like browsers)
+    that open a new window under an existing PID.
+    """
+    deadline = time.monotonic() + max(0.5, timeout)
+    proc_budget = min(timeout, max(2.0, timeout * 0.7))
+    appeared = appidentity.wait_for_launch(spoken, before, timeout=proc_budget)
+
+    before_keys = {
+        (int(w.get("hwnd") or 0), str(w.get("title") or ""))
+        for w in before_snap.windows
+    }
+    saw_window = False
+    while time.monotonic() < deadline:
+        vis = [w for w in verify.find_visible_windows(spoken) if not w.get("minimized")]
+        if vis:
+            saw_window = True
+            break
+        cur = verify.capture_snapshot(with_uia=False, with_image=False)
+        for w in cur.windows:
+            if (int(w.get("hwnd") or 0), str(w.get("title") or "")) not in before_keys:
+                if not w.get("minimized"):
+                    saw_window = True
+                    break
+        if saw_window:
+            break
+        time.sleep(0.2)
+
+    if saw_window:
+        time.sleep(0.25)
+
+    after_snap = verify.capture_snapshot(with_uia=False, with_image=True)
+    result = verify.verify_transition(
+        before_snap,
+        after_snap,
+        app_name=spoken,
+        expect=f"Application window for {spoken} opened and is visible on screen",
+        use_vision=False,
+    )
+    return appeared, result
+
+
 def _launch_and_verify(player, spoken: str, launcher_name: str,
-                       before: set[int]) -> None:
+                       before: set[int],
+                       before_snap: Optional[verify.Snapshot] = None) -> None:
     """The part that takes seconds. Speaks ONLY when something needs saying.
 
     Silence means it worked: the window is on the user's screen and a second
@@ -298,23 +346,31 @@ def _launch_and_verify(player, spoken: str, launcher_name: str,
     whatsapp_call.py applies to a phone that is already ringing.
     """
     try:
+        if before_snap is None:
+            before_snap = verify.capture_snapshot(with_uia=False, with_image=True)
+
         launcher = _LAUNCHERS[_SYSTEM]
         requested = launcher(launcher_name)
         if not requested and launcher_name.lower() != spoken.lower():
             requested = launcher(spoken)
 
-        appeared = appidentity.wait_for_launch(
-            spoken, before, timeout=_LAUNCH_TIMEOUT
+        appeared, trans = _wait_for_visible_window(
+            spoken, before, before_snap, timeout=_LAUNCH_TIMEOUT
         )
-        if appeared is not None:
-            _log(player, f"{get_assistant_name()}: {appeared.label} is open.")
+        if trans.verified:
+            label = appeared.label if appeared is not None else spoken
+            _log(player, f"{get_assistant_name()}: {label} is open ({trans.summary}).")
             return
 
         if not requested:
             trouble = (f"{spoken} could not be started - nothing on this system "
                        f"answers to that name, so it may not be installed")
+        elif appeared is not None:
+            trouble = (f"{spoken} started a background process ({appeared.label}), "
+                       f"but no visible window could be confirmed on screen within "
+                       f"{int(_LAUNCH_TIMEOUT)} seconds — it may be in the tray or still loading")
         else:
-            trouble = (f"{spoken} was asked to start but no new application "
+            trouble = (f"{spoken} was asked to start but no visible application window "
                        f"appeared within {int(_LAUNCH_TIMEOUT)} seconds, so it "
                        f"is NOT confirmed open - it may be slow to load, or not "
                        f"installed under that name")
@@ -363,22 +419,33 @@ def open_app(parameters=None, response=None, player=None,
         if meant is not None:
             print(f"[open_app] {spoken!r} means {meant.name!r} on this system")
             spoken = meant.name
+    before_snap = verify.capture_snapshot(with_uia=False, with_image=True)
+
     listed = installed_apps.find(spoken)
     if listed is not None and _SYSTEM == "Windows":
         # Its window on the taskbar, minimised or behind others, by the name
         # the system shows for it: a store app's window belongs to the frame
         # host, not to its own process, so raising the process missed a
-        # minimised Settings (2026-10-13). Checked: done only when in front.
+        # minimised Settings (2026-10-13). Checked: done only when visible.
         try:
             from core import screenact
             raised = screenact._from_taskbar(listed.name)
         except Exception:
             raised = None
         if raised is not None and raised.ok:
-            _log(player, f"{get_assistant_name()}: {listed.name} brought to the front.")
-            return _then_screen_agent(outcome.done(
-                "open_app", app=spoken, matched=listed.name,
-                already_running=True, focused=True, verified=True))
+            time.sleep(0.12)
+            after_snap = verify.capture_snapshot(with_uia=False, with_image=True)
+            trans = verify.verify_transition(
+                before_snap, after_snap,
+                app_name=listed.name,
+                expect=f"{listed.name} window came to the front and is visible",
+            )
+            if trans.verified:
+                _log(player, f"{get_assistant_name()}: {listed.name} brought to the front.")
+                return _then_screen_agent(outcome.done(
+                    "open_app", app=spoken, matched=listed.name,
+                    already_running=True, focused=True, verified=True,
+                    evidence=trans.summary))
     existing = appidentity.running(spoken, include_self=True)
     if existing and listed is not None:
         # The system lists a program by this name, so "already running" means
@@ -418,11 +485,20 @@ def open_app(parameters=None, response=None, player=None,
         # running Store app, and that is the path that ends up serving them.
         for candidate in existing[:8]:
             if appidentity.focus(candidate):
-                _log(player, f"{get_assistant_name()}: {candidate.label} brought to the front.")
-                return _then_screen_agent(outcome.done(
-                    "open_app", app=spoken, matched=candidate.label,
-                    already_running=True, focused=True, verified=True,
-                ))
+                time.sleep(0.15)
+                after_snap = verify.capture_snapshot(with_uia=False, with_image=True)
+                trans = verify.verify_transition(
+                    before_snap, after_snap,
+                    app_name=spoken,
+                    expect=f"{candidate.label} window came to the front",
+                )
+                if trans.verified:
+                    _log(player, f"{get_assistant_name()}: {candidate.label} brought to the front.")
+                    return _then_screen_agent(outcome.done(
+                        "open_app", app=spoken, matched=candidate.label,
+                        already_running=True, focused=True, verified=True,
+                        evidence=trans.summary,
+                    ))
         print(f"[open_app] {best.label} is running but no window could be "
               f"raised — launching it instead, which is what brings back an "
               f"app that is only in the tray.")
@@ -448,7 +524,7 @@ def open_app(parameters=None, response=None, player=None,
 
     threading.Thread(
         target=_launch_and_verify,
-        args=(player, spoken, launcher_name, before),
+        args=(player, spoken, launcher_name, before, before_snap),
         daemon=True, name=f"open-app-{spoken[:20]}",
     ).start()
 
@@ -478,15 +554,11 @@ def _startable(name: str) -> bool:
 
 
 def _then_screen_agent(result: str) -> str:
-    """In the product, what comes after an open. "Open Blender and add a
-    cylinder" went here, Blender opened, and the turn ended with nothing added
-    (beta 2026-10-12); the work inside a program is the screen agent's."""
-    try:
-        from core import edition
-        if not edition.is_product():
-            return result
-    except Exception:
-        return result
+    """Guide multi-step follow-up into ``screen_agent`` across all builds.
+
+    "Open Blender and add a cylinder" used to open Blender and stop there;
+    in-app work belongs to ``screen_agent`` so every step is visually checked.
+    """
     return (f"{result} -- If the user asked only to open it, say it is opening. If they "
             f"asked for ANYTHING more in it (add, make, change, find, show how...), call "
             f"screen_agent NOW, in this same turn, with the whole task: it waits for the "

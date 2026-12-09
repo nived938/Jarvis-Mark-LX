@@ -9,11 +9,13 @@ import platform
 import shutil
 import subprocess
 import threading
+import time
 import webbrowser
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
+from urllib.parse import urlparse
 
-from core import appidentity, outcome
+from core import appidentity, outcome, verify
 
 # Importing playwright cost 198 ms at every launch, paid by action discovery
 # whether or not a browser was ever opened. It is the second-largest import in
@@ -463,42 +465,135 @@ def _launch_flags(name: str) -> list[str]:
             if name in _CHROMIUM_FAMILY else [])
 
 
-def _native_outcome(name: str, url: str) -> str:
-    """What a native launch actually established, as opposed to what it asked for.
+_BROWSER_PROC_HINTS = (
+    "chrome", "msedge", "edge", "brave", "firefox", "opera", "safari",
+    "vivaldi", "arc", "chromium", "browser",
+)
+_ERROR_TITLE_HINTS = (
+    "404", "not found", "can't be reached", "this site can", "problem loading",
+    "page isn't working", "server not found",
+)
 
-    THIS RETURNED A SENTENCE SAYING "Opened", AND IT WAS NOT TRUE ENOUGH
-        Handing a URL to a browser executable proves one thing: the executable
-        started. It proves nothing about the page. The address may 404, redirect
-        to a sign-in wall, or - the case that exposed this - be an address the
-        model invented because it did not know the real one.
 
-        Asked to open a user's own YouTube channel, the model guessed a path
-        that does not exist. The browser opened it, this function answered
-        "Opened in operagx: <that address>", and the assistant reported the
-        channel as open while the screen showed an error page. A bare success
-        sentence is exactly the invitation to invent the rest that the rest of
-        this project spent a release removing.
-
-    The browser itself CAN be confirmed, cheaply, from the process table, so
-    that part is reported as fact and the page is reported as unconfirmed. Two
-    different things, said separately, which is the whole point of the outcome
-    vocabulary.
-    """
-    running = bool(appidentity.running(name))
+def _site_keyword(url: str) -> str:
     if not url:
-        if running:
-            return outcome.done("browser_control", browser=name, opened=True,
-                                verified=True)
+        return ""
+    try:
+        host = (urlparse(url).hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        part = host.split(".")[0] if host else ""
+        return part if len(part) >= 3 else host
+    except Exception:
+        return ""
+
+
+def _native_outcome(name: str, url: str,
+                    before_snap: Optional[verify.Snapshot] = None) -> str:
+    """Confirm via Look-Before -> Act -> Look-After whether the browser opened.
+
+    Checking only ``appidentity.running(name)`` + unconditional ``unverified``
+    meant saying "open youtube" opened YouTube right in front of the user while
+    JARVIS told them it could not confirm whether it opened.
+    """
+    site_kw = _site_keyword(url)
+    matched_title = ""
+    timeout_s = 3.0 if url else 1.5
+    deadline = time.monotonic() + timeout_s
+
+    before_fg = (
+        before_snap.fg_pid if before_snap else 0,
+        (before_snap.fg_title or "").strip() if before_snap else "",
+    )
+    before_keys = {
+        (int(w.get("hwnd") or 0), str(w.get("title") or ""))
+        for w in (before_snap.windows if before_snap else [])
+    }
+
+    while time.monotonic() < deadline:
+        cur = verify.capture_snapshot(with_uia=False, with_image=False)
+        cur_title = (cur.fg_title or "").strip()
+        cur_app = (cur.fg_app or "").lower()
+
+        if site_kw:
+            for w in cur.windows:
+                if w.get("minimized"):
+                    continue
+                wt = str(w.get("title") or "")
+                wp = str(w.get("process") or "").lower()
+                if site_kw in wt.lower() and (
+                    not name or name.lower() in wp or any(b in wp or b in wt.lower() for b in _BROWSER_PROC_HINTS)
+                ):
+                    matched_title = wt
+                    break
+            if matched_title:
+                break
+
+        fg_changed = (cur.fg_pid, cur_title) != before_fg and not cur.is_self
+        if fg_changed and (
+            (name and name.lower() in cur_app)
+            or any(b in cur_app or b in cur_title.lower() for b in _BROWSER_PROC_HINTS)
+            or (site_kw and site_kw in cur_title.lower())
+        ):
+            matched_title = cur_title
+            break
+
+        for w in cur.windows:
+            key = (int(w.get("hwnd") or 0), str(w.get("title") or ""))
+            if key not in before_keys and not w.get("minimized"):
+                wp = str(w.get("process") or "").lower()
+                wt = str(w.get("title") or "")
+                if any(b in wp or b in wt.lower() for b in _BROWSER_PROC_HINTS):
+                    matched_title = wt
+                    break
+        if matched_title:
+            break
+        time.sleep(0.25)
+
+    if matched_title:
+        time.sleep(0.15)
+
+    after_snap = verify.capture_snapshot(with_uia=False, with_image=True)
+    if matched_title and any(err in matched_title.lower() for err in _ERROR_TITLE_HINTS):
         return outcome.unverified(
             "browser_control",
-            "the browser was launched but has not appeared in the process list "
-            "yet", browser=name)
+            f"the browser opened '{matched_title}', which looks like an error page",
+            browser=name or after_snap.fg_app or "default",
+            url=url or None,
+            window=matched_title,
+        )
+
+    if before_snap is not None:
+        res = verify.verify_transition(
+            before_snap,
+            after_snap,
+            app_name=site_kw or name,
+            expect=f"Browser opened {url or name} and is visible on screen",
+        )
+        if res.verified or matched_title:
+            return outcome.done(
+                "browser_control",
+                browser=name or after_snap.fg_app or "default",
+                url=url or None,
+                opened=True,
+                verified=True,
+                window=(matched_title or res.fg_title or None),
+                check=res.tier if res.verified else "tier1_window",
+                evidence=res.summary,
+            )
+
+    running = bool(name and appidentity.running(name))
+    if not url and running:
+        return outcome.done("browser_control", browser=name, opened=True, verified=True)
+
     return outcome.unverified(
         "browser_control",
-        "the address was handed to the browser, which does not report back - "
-        "whether the page actually loaded, redirected or does not exist is NOT "
-        "known, so it must not be described as open",
-        browser=name, url=url, browser_running=running)
+        "the address was handed to the browser, but no visible browser window "
+        "or screen change could be confirmed",
+        browser=name or None,
+        url=url or None,
+        browser_running=running or None,
+    )
 
 
 def _open_native(url: str, browser_name: Optional[str]) -> str:
@@ -521,6 +616,8 @@ def _open_native(url: str, browser_name: Optional[str]) -> str:
         # No URL → only a window will open; needs the default browser's exe
         name = _detect_default_browser()
 
+    before_snap = verify.capture_snapshot(with_uia=False, with_image=True)
+
     # Specific browser → launch its own executable, exactly like the user would.
     if name:
         if _OS == "Darwin":
@@ -529,7 +626,7 @@ def _open_native(url: str, browser_name: Optional[str]) -> str:
                 cmd = ["open", "-a", app] + ([url] if url else [])
                 try:
                     subprocess.run(cmd, check=True, timeout=10)
-                    return _native_outcome(name, url)
+                    return _native_outcome(name, url, before_snap=before_snap)
                 except Exception as e:
                     print(f"[Browser] 'open -a {app}' failed ({e}), trying binary…")
 
@@ -546,7 +643,7 @@ def _open_native(url: str, browser_name: Optional[str]) -> str:
                     [exe] + _launch_flags(name) + ([url] if url else []),
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
-                return _native_outcome(name, url)
+                return _native_outcome(name, url, before_snap=before_snap)
             except Exception as e:
                 print(f"[Browser] Native launch failed for {name}: {e}")
         print(f"[Browser] '{name}' not found — falling back to default browser.")
@@ -567,27 +664,11 @@ def _open_native(url: str, browser_name: Optional[str]) -> str:
                 ["xdg-open", url],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-        # HANDED TO THE OPERATING SYSTEM, NOT CONFIRMED.
-        #
-        # os.startfile / open / xdg-open all return as soon as the request is
-        # accepted. None of them waits for a browser, and none reports whether
-        # the page loaded — the same gap that made open_app say "Opened
-        # Spotify." off the back of a shell starting. Unlike the playwright
-        # path above there is no page object here to read a url from, so this
-        # says what it actually knows.
-        return outcome.unverified(
-            "browser_control",
-            "the address was handed to the system's default browser, which "
-            "does not report back - the page is not confirmed open",
-            url=url)
+        return _native_outcome(name or "", url, before_snap=before_snap)
     except Exception:
         try:
             if webbrowser.open(url):
-                return outcome.unverified(
-                    "browser_control",
-                    "the address was handed to the default browser, which does "
-                    "not report back - the page is not confirmed open",
-                    url=url)
+                return _native_outcome(name or "", url, before_snap=before_snap)
         except Exception:
             pass
         return outcome.failed(

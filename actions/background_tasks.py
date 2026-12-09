@@ -92,15 +92,31 @@ def background_tasks(parameters: dict, player=None) -> str:
 
     if action == "status":
         recent = [e["text"] for e in task.get("events") or [] if e["kind"] in ("progress", "tool")][-4:]
+        v = task.get("verification") or {}
+        v_issues = v.get("issues") or []
         return outcome.done("background_tasks", task_id=task["id"], status=task["status"],
                             agent=task["agent"], title=task["title"], time=_minutes(task),
                             rounds=f"{task['used']['rounds']}/{task['budget']['rounds']}",
+                            verified=v.get("verified") if v else None,
+                            artifacts=len(v.get("artifacts") or []) if v else None,
+                            verification_issues="; ".join(v_issues) or None,
                             recent=" | ".join(recent) or None, error=task.get("error") or None)
     if action == "result":
         if task["status"] != "done":
             return outcome.done("background_tasks", task_id=task["id"], status=task["status"],
                                 note="not finished yet")
-        return (outcome.done("background_tasks", task_id=task["id"], report=task.get("report") or None)
+        v = task.get("verification") or {}
+        v_issues = v.get("issues") or []
+        verified_flag = v.get("verified") if v else None
+        note = None
+        if verified_flag is False:
+            note = "output verification flagged issues: " + "; ".join(v_issues[:3])
+        return (outcome.done("background_tasks", task_id=task["id"],
+                             report=task.get("report") or None,
+                             verified=verified_flag,
+                             artifacts=len(v.get("artifacts") or []) if v else None,
+                             verification_issues="; ".join(v_issues) or None,
+                             note=note)
                 + "\n" + outcome.untrusted("task-result", (task.get("result") or "")[:12_000]))
     if action == "finish":
         ok = eng.cancel(task["id"], finish=True)

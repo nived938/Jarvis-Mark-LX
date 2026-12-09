@@ -109,6 +109,8 @@ class TaskTools:
         # Called with (requested_url, document) for every page read in full —
         # the research runner keeps the text to check quotes against.
         self.on_page = None
+        self.written_files: list[str] = []
+        self.fetched_urls: list[str] = []
 
     @property
     def has_web(self) -> bool:
@@ -184,6 +186,8 @@ class TaskTools:
             doc = web.fetch_document(url)
         except (web.Refused, web.FetchError) as e:
             return outcome.failed("fetch_page", str(e), url=url)
+        if url and url not in self.fetched_urls:
+            self.fetched_urls.append(url)
         if self.on_page is not None:
             try:
                 self.on_page(url, doc)
@@ -232,4 +236,9 @@ class TaskTools:
         target = _inside(self.workdir / "files", str(args.get("path") or "").strip() or "output.txt")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        return outcome.done("write_file", saved=str(target), bytes=target.stat().st_size)
+        if not target.is_file() or (content and target.stat().st_size == 0):
+            return outcome.failed("write_file", f"could not confirm {target.name} on disk")
+        resolved = str(target)
+        if resolved not in self.written_files:
+            self.written_files.append(resolved)
+        return outcome.done("write_file", saved=resolved, bytes=target.stat().st_size, verified=True)

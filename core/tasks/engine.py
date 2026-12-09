@@ -403,7 +403,7 @@ class TaskEngine:
                 used_s += self._clock() - round_began
                 self._account(tid, used_s, rounds + (0 if final else 1))
                 result = (reply.get("text") or last_text or "").strip()
-                self._complete(tid, result or "The task ended without a written result.")
+                self._complete(tid, result or "The task ended without a written result.", tools=tools)
                 return
 
             if reply.get("text"):
@@ -454,14 +454,117 @@ class TaskEngine:
         except Exception:
             traceback.print_exc()
 
-    def _complete(self, tid: str, result: str) -> None:
+    def _verify_task_outputs(self, tid: str, task: dict, result: str,
+                             tools=None, report_path: str = "") -> dict:
+        """Verify artifacts written to disk and URLs referenced in *result*."""
+        issues: list[str] = []
+        artifacts: list[dict] = []
+
+        if not (result or "").strip():
+            issues.append("task finished with an empty result")
+
+        candidates: list[Path] = []
+        seen_paths: set[str] = set()
+        for raw_p in list(getattr(tools, "written_files", []) or []):
+            p = Path(str(raw_p))
+            key = str(p.resolve()) if p.exists() else str(p)
+            if key not in seen_paths:
+                seen_paths.add(key)
+                candidates.append(p)
+
+        files_dir = self.store.workdir(tid) / "files"
+        if files_dir.is_dir():
+            for p in sorted(files_dir.rglob("*")):
+                if p.is_file():
+                    key = str(p.resolve())
+                    if key not in seen_paths:
+                        seen_paths.add(key)
+                        candidates.append(p)
+
+        for p in candidates:
+            exists = p.is_file()
+            size = p.stat().st_size if exists else 0
+            ok = exists and size > 0
+            artifacts.append({
+                "path": str(p),
+                "name": p.name,
+                "exists": exists,
+                "bytes": size,
+                "ok": ok,
+            })
+            if not ok:
+                issues.append(f"artifact missing or empty: {p.name}")
+
+        if report_path:
+            rp = Path(report_path)
+            if not rp.is_file() or rp.stat().st_size == 0:
+                issues.append("task report file is missing or empty")
+
+        fetched_urls = [
+            u.rstrip("/")
+            for u in (getattr(tools, "fetched_urls", []) or [])
+            if isinstance(u, str) and u.strip()
+        ]
+        fetched_set = set(fetched_urls)
+        cited_urls = []
+        for m in re.findall(r"https?://[^\s<>)\"']+", result or ""):
+            cleaned = m.rstrip(".,;:!?")
+            if cleaned and cleaned not in cited_urls:
+                cited_urls.append(cleaned)
+
+        unfetched = []
+        if cited_urls and tools is not None and getattr(tools, "has_web", False):
+            for u in cited_urls:
+                norm = u.rstrip("/")
+                if norm not in fetched_set and not any(norm.startswith(f + "/") for f in fetched_set):
+                    unfetched.append(u)
+        if unfetched:
+            issues.append(
+                f"{len(unfetched)} cited URL(s) were not fetched/verified: "
+                + ", ".join(unfetched[:3])
+            )
+
+        return {
+            "verified": len(issues) == 0,
+            "artifacts": artifacts,
+            "sources_fetched": len(fetched_urls),
+            "cited_urls": len(cited_urls),
+            "issues": issues,
+            "checked_at": round(self._clock(), 1),
+        }
+
+    def _complete(self, tid: str, result: str, tools=None) -> None:
         task = self.store.get(tid)
         report = ""
         try:
             report = str(self._write_report(task, result))
         except Exception as e:
             self._log(f"[Tasks] report for {tid} could not be written: {e}")
-        self._finish(tid, "done", result=result[:_RESULT_CAP], report=report)
+
+        verification = self._verify_task_outputs(
+            tid, task, result, tools=tools, report_path=report
+        )
+        if report:
+            try:
+                rp = Path(report)
+                if rp.is_file():
+                    lines = ["", "---", "", "## Output Verification", ""]
+                    lines.append(f"- **Status:** {'verified' if verification['verified'] else 'issues detected'}")
+                    lines.append(f"- **Artifacts checked:** {len(verification['artifacts'])}")
+                    lines.append(f"- **Sources fetched:** {verification['sources_fetched']}")
+                    for iss in verification["issues"]:
+                        lines.append(f"- **Issue:** {iss}")
+                    with rp.open("a", encoding="utf-8") as fh:
+                        fh.write("\n".join(lines) + "\n")
+            except Exception:
+                pass
+
+        self._finish(
+            tid, "done",
+            result=result[:_RESULT_CAP],
+            report=report,
+            verification=verification,
+        )
 
     def _write_report(self, task: dict, result: str) -> Path:
         self.reports_dir.mkdir(parents=True, exist_ok=True)

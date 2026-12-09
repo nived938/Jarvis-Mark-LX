@@ -15,7 +15,7 @@ import time
 import random
 from pathlib import Path
 
-from core import appidentity, outcome
+from core import appidentity, outcome, verify
 from core.lazyimport import LazyModule, installed
 
 # pyautogui and pyperclip are imported on first USE, not at launch — see
@@ -505,6 +505,82 @@ def _screen_find(description: str) -> tuple[int, int] | None:
 
     return None
 
+def _uia_find_element(description: str) -> tuple[tuple[int, int] | None, str]:
+    """Locate *description* via accessibility tree first, falling back to Vision."""
+    desc = (description or "").strip()
+    if not desc:
+        return None, ""
+    try:
+        from core import screenview
+        view = screenview.look(budget_s=0.6, allow_ocr=False)
+        if view is not None and not view.degraded and view.elements:
+            hits = view.find(desc, interactable_only=True, limit=3)
+            if not hits:
+                hits = view.find(desc, interactable_only=False, limit=3)
+            for el in hits:
+                cx, cy = el.center
+                if cx > 0 and cy > 0:
+                    return (int(cx), int(cy)), f"uia:{el.role or 'element'} ({el.label[:40]})"
+    except Exception:
+        pass
+    coords = _screen_find(desc)
+    if coords:
+        return coords, "vision"
+    return None, ""
+
+
+def _run_verified_action(
+    action_name: str,
+    fn,
+    *,
+    x: int | None = None,
+    y: int | None = None,
+    expect: str = "",
+    typed_text: str = "",
+    use_vision: bool = False,
+    allow_self: bool = False,
+    with_uia: bool = True,
+    settle_s: float = 0.18,
+    detail: str = "",
+) -> str:
+    """Execute a GUI action using Look-Before -> Act -> Look-After."""
+    ok, why = verify.guard_target_focus(
+        action_name, x=x, y=y, allow_self=allow_self
+    )
+    if not ok:
+        return outcome.failed(action_name, why)
+
+    before = verify.capture_snapshot(with_uia=with_uia, with_image=True, budget_s=0.5)
+    raw_msg = fn()
+    if settle_s > 0:
+        time.sleep(settle_s)
+    after = verify.capture_snapshot(with_uia=with_uia, with_image=True, budget_s=0.5)
+    res = verify.verify_transition(
+        before,
+        after,
+        expect=expect,
+        typed_text=typed_text,
+        use_vision=use_vision,
+    )
+    info = detail or (raw_msg if isinstance(raw_msg, str) else "")
+    win = res.fg_title[:60] or res.fg_app or None
+    if res.verified:
+        return outcome.done(
+            action_name,
+            detail=info or None,
+            verified=True,
+            check=res.tier,
+            evidence=res.summary,
+            window=win,
+        )
+    return outcome.unverified(
+        action_name,
+        res.summary or "screen did not show a measurable change after the action",
+        detail=info or None,
+        window=win,
+    )
+
+
 def computer_control(
     parameters: dict,
     response=None,
@@ -566,71 +642,161 @@ def computer_control(
         print(f"[ComputerControl] {action}")
 
     print(f"[ComputerControl] ▶ {action}  {params}")
+    use_vision = bool(params.get("verify_vision", False))
+    allow_self = bool(params.get("allow_self", False))
 
     try:
 
         if action == "type":
-            return _type(params.get("text", ""))
+            txt = params.get("text", "")
+            return _run_verified_action(
+                "type",
+                lambda: _type(txt),
+                expect=f"Text {txt[:40]!r} typed into target field",
+                typed_text=txt,
+                use_vision=use_vision,
+                allow_self=allow_self,
+            )
 
         if action == "smart_type":
-            return _smart_type(
-                params.get("text", ""),
-                clear_first=params.get("clear_first", True),
+            txt = params.get("text", "")
+            clear_first = params.get("clear_first", True)
+            return _run_verified_action(
+                "smart_type",
+                lambda: _smart_type(txt, clear_first=clear_first),
+                expect=f"Text {txt[:40]!r} entered into target field",
+                typed_text=txt,
+                use_vision=use_vision,
+                allow_self=allow_self,
             )
 
         if action in ("click", "left_click"):
-            return _click(params.get("x"), params.get("y"), "left", 1)
+            cx, cy = params.get("x"), params.get("y")
+            return _run_verified_action(
+                action,
+                lambda: _click(cx, cy, "left", 1),
+                x=cx,
+                y=cy,
+                expect=f"Left click at ({cx}, {cy}) triggered a UI response",
+                use_vision=use_vision,
+                allow_self=allow_self,
+                settle_s=0.22,
+            )
 
         if action == "double_click":
-            return _click(params.get("x"), params.get("y"), "left", 2)
+            cx, cy = params.get("x"), params.get("y")
+            return _run_verified_action(
+                "double_click",
+                lambda: _click(cx, cy, "left", 2),
+                x=cx,
+                y=cy,
+                expect=f"Double click at ({cx}, {cy}) opened or activated target",
+                use_vision=use_vision,
+                allow_self=allow_self,
+                settle_s=0.25,
+            )
 
         if action == "right_click":
-            return _click(params.get("x"), params.get("y"), "right", 1)
+            cx, cy = params.get("x"), params.get("y")
+            return _run_verified_action(
+                "right_click",
+                lambda: _click(cx, cy, "right", 1),
+                x=cx,
+                y=cy,
+                expect=f"Right click at ({cx}, {cy}) opened a context menu or response",
+                use_vision=use_vision,
+                allow_self=allow_self,
+                settle_s=0.22,
+            )
 
         if action == "move":
             return _move(int(params.get("x", 0)), int(params.get("y", 0)))
 
         if action == "drag":
-            return _drag(
-                int(params.get("x1", 0)), int(params.get("y1", 0)),
-                int(params.get("x2", 0)), int(params.get("y2", 0)),
+            x1, y1 = int(params.get("x1", 0)), int(params.get("y1", 0))
+            x2, y2 = int(params.get("x2", 0)), int(params.get("y2", 0))
+            return _run_verified_action(
+                "drag",
+                lambda: _drag(x1, y1, x2, y2),
+                x=x1,
+                y=y1,
+                expect=f"Dragged from ({x1},{y1}) to ({x2},{y2})",
+                use_vision=use_vision,
+                allow_self=allow_self,
+                settle_s=0.22,
             )
 
         if action == "hotkey":
             raw  = params.get("keys", "")
             keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else raw
-            return _hotkey(*keys)
+            return _run_verified_action(
+                "hotkey",
+                lambda: _hotkey(*keys),
+                expect=f"Keyboard shortcut {raw!r} triggered a visible change",
+                use_vision=use_vision,
+                allow_self=allow_self,
+            )
 
         if action == "press":
-            return _press(params.get("key", "enter"))
+            key = params.get("key", "enter")
+            return _run_verified_action(
+                "press",
+                lambda: _press(key),
+                expect=f"Key press {key!r} triggered a UI response",
+                use_vision=use_vision,
+                allow_self=allow_self,
+            )
 
         if action == "scroll":
-            return _scroll(
-                direction=params.get("direction", "down"),
-                amount=int(params.get("amount", 3)),
+            direction = params.get("direction", "down")
+            amount = int(params.get("amount", 3))
+            return _run_verified_action(
+                "scroll",
+                lambda: _scroll(direction=direction, amount=amount),
+                expect=f"Scrolled {direction} by {amount}",
+                use_vision=use_vision,
+                allow_self=allow_self,
+                with_uia=False,
+                settle_s=0.12,
             )
 
         if action == "copy":
             return _clipboard_get()
 
         if action == "paste":
-            return _clipboard_paste(params.get("text", ""))
+            txt = params.get("text", "")
+            return _run_verified_action(
+                "paste",
+                lambda: _clipboard_paste(txt),
+                expect=f"Pasted text {txt[:40]!r} into target field",
+                typed_text=txt,
+                use_vision=use_vision,
+                allow_self=allow_self,
+            )
 
         if action == "screenshot":
             return _screenshot(params.get("path"))
 
         if action == "screen_find":
-            coords = _screen_find(params.get("description", ""))
-            return f"{coords[0]},{coords[1]}" if coords else "NOT_FOUND"
+            coords, source = _uia_find_element(params.get("description", ""))
+            return f"{coords[0]},{coords[1]} ({source})" if coords else "NOT_FOUND"
 
         if action == "screen_click":
-            desc   = params.get("description", "")
-            coords = _screen_find(desc)
+            desc = params.get("description", "")
+            coords, source = _uia_find_element(desc)
             if coords:
-                time.sleep(0.2)
-                _click(x=coords[0], y=coords[1])
-                return f"Clicked '{desc}' at {coords}"
-            return f"Element not found on screen: '{desc}'"
+                return _run_verified_action(
+                    "screen_click",
+                    lambda: _click(x=coords[0], y=coords[1]),
+                    x=coords[0],
+                    y=coords[1],
+                    expect=f"Clicked '{desc}' via {source} at {coords} and screen responded",
+                    use_vision=use_vision,
+                    allow_self=allow_self,
+                    settle_s=0.25,
+                    detail=f"clicked '{desc}' via {source} at {coords}",
+                )
+            return outcome.failed("screen_click", f"element not found on screen: '{desc}'")
 
         if action == "wait":
             secs = float(params.get("seconds", 1.0))
@@ -639,10 +805,50 @@ def computer_control(
             return f"Waited {secs}s"
 
         if action == "clear_field":
-            return _clear_field()
+            return _run_verified_action(
+                "clear_field",
+                _clear_field,
+                expect="Target input field cleared",
+                use_vision=use_vision,
+                allow_self=allow_self,
+            )
 
         if action == "focus_window":
-            return _focus_window(params.get("title", ""))
+            title = params.get("title", "")
+            before = verify.capture_snapshot(with_uia=False, with_image=True, budget_s=0.4)
+            msg = _focus_window(title)
+            time.sleep(0.2)
+            after = verify.capture_snapshot(with_uia=False, with_image=True, budget_s=0.4)
+            res = verify.verify_transition(
+                before, after, app_name=title,
+                expect=f"Window matching '{title}' came to front",
+                use_vision=use_vision,
+            )
+            if not res.verified and title:
+                try:
+                    from core import screenact
+                    act = screenact.focus_app(title)
+                    if act.ok:
+                        time.sleep(0.2)
+                        after = verify.capture_snapshot(with_uia=False, with_image=True, budget_s=0.4)
+                        res = verify.verify_transition(
+                            before, after, app_name=title,
+                            expect=f"Window matching '{title}' came to front",
+                            use_vision=use_vision,
+                        )
+                        msg = act.detail or msg
+                except Exception:
+                    pass
+            if res.verified:
+                return outcome.done(
+                    "focus_window", target=title, matched=res.fg_title or res.fg_app,
+                    verified=True, check=res.tier, evidence=res.summary,
+                )
+            return outcome.unverified(
+                "focus_window",
+                res.summary or f"could not confirm '{title}' came to the front",
+                target=title, detail=msg,
+            )
 
         if action in ("close_app", "close_application", "quit_app"):
             return _close_app(
@@ -775,6 +981,10 @@ TOOL = {
             "path": {
                 "type": "STRING",
                 "description": "Save path for screenshot"
+            },
+            "verify_vision": {
+                "type": "BOOLEAN",
+                "description": "Set true to require multimodal before/after Vision confirmation even when screen changed"
             }
         },
         "required": [
